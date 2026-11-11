@@ -1,0 +1,86 @@
+---
+- name: Test KV event type filtering
+  block:
+    - name: Create rulebook for KV-specific events
+      ansible.builtin.copy:
+        dest: "{{ output_dir }}/test_kv_events.yml"
+        content: |
+          ---
+          - name: KV Events Test
+            hosts: localhost
+            sources:
+              - hashicorp.vault.vault_events:
+                  url: "{{ vault_url }}"
+                  token: "{{ vault_token_from_setup_auth_token }}"
+                  namespace: "{{ vault_namespace }}"
+                  event_types:
+                    - "kv-v2/*"
+            rules:
+              - name: Log all KV events
+                condition: event.vault.event_type is match("kv-v2/.*")
+                action:
+                  debug:
+                    msg: "KV_EVENT: {{ event.vault.event_type }}"
+
+    - name: Start ansible-rulebook for KV events
+      ansible.builtin.shell: |
+        ansible-rulebook -i localhost, \
+          --rulebook {{ output_dir }}/test_kv_events.yml \
+          > {{ output_dir }}/kv_events.log 2>&1 &
+        echo $! > {{ output_dir }}/kv_events.pid
+      async: 120
+      poll: 0
+
+    - name: Wait for listener to start
+      ansible.builtin.wait_for:
+        path: "{{ output_dir }}/kv_events.log"
+        search_regex: "Listening for Vault events"
+        timeout: 30
+
+    - name: Trigger KV write event
+      hashicorp.vault.kv2_secret:
+        url: "{{ vault_url }}"
+        token: "{{ vault_token_from_setup_auth_token }}"
+        namespace: "{{ vault_namespace }}"
+        engine_mount_point: "{{ secret_mount_path }}"
+        path: integration-test/vault-events/kv-test
+        data:
+          operation: "write"
+          timestamp: "{{ ansible_date_time.iso8601 }}"
+
+    - name: Wait for write event
+      ansible.builtin.wait_for:
+        path: "{{ output_dir }}/kv_events.log"
+        search_regex: "kv-v2/data-write"
+        timeout: 30
+
+    - name: Trigger KV delete event
+      hashicorp.vault.kv2_secret:
+        url: "{{ vault_url }}"
+        token: "{{ vault_token_from_setup_auth_token }}"
+        namespace: "{{ vault_namespace }}"
+        engine_mount_point: "{{ secret_mount_path }}"
+        path: integration-test/vault-events/kv-test
+        state: absent
+
+    - name: Wait for delete event
+      ansible.builtin.wait_for:
+        path: "{{ output_dir }}/kv_events.log"
+        search_regex: "kv-v2/data-delete"
+        timeout: 30
+
+    - name: Verify both event types were received
+      ansible.builtin.shell: |
+        grep -c "kv-v2/data-write" {{ output_dir }}/kv_events.log && \
+        grep -c "kv-v2/data-delete" {{ output_dir }}/kv_events.log
+      register: event_counts
+
+    - name: Assert both events received
+      ansible.builtin.assert:
+        that:
+          - event_counts.rc == 0
+
+  always:
+    - name: Stop rulebook
+      ansible.builtin.shell: kill $(cat {{ output_dir }}/kv_events.pid) 2>/dev/null || true
+      ignore_errors: true
